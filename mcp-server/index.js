@@ -35,7 +35,7 @@ const SceneSchema = z.object({
 
 const server = new McpServer({
   name: "free-video-maker-mcp",
-  version: "1.2.0",
+  version: "1.3.0",
 });
 
 server.tool(
@@ -324,6 +324,85 @@ server.tool(
         {
           type: "text",
           text: `Render plan tersimpan di drafts/${safeSlug}.render-plan.json:\n${JSON.stringify(renderPlan, null, 2)}`,
+        },
+      ],
+    };
+  }
+);
+
+server.tool(
+  "generate_ffmpeg_command",
+  "Menyusun perintah ffmpeg siap jalan di Termux berdasarkan drafts/<slug>.render-plan.json",
+  {
+    slug: z.string().describe("Nama slug draf yang sudah memiliki render-plan.json"),
+    backgroundInput: z
+      .string()
+      .optional()
+      .describe("Opsional: path relatif file video/gambar latar di proyek, misalnya static/bg.mp4 atau static/bg.png"),
+    bgColor: z
+      .string()
+      .default("0x0f0f12")
+      .describe("Warna latar belakang hex tanpa # jika memakai kanvas polos, misalnya 0x0f0f12"),
+  },
+  async ({ slug, backgroundInput, bgColor }) => {
+    const safeSlug = sanitizeSlug(slug);
+    const draftsDir = resolveSafePath("drafts");
+    const planPath = path.join(draftsDir, `${safeSlug}.render-plan.json`);
+    const rawPlan = await fs.readFile(planPath, "utf8");
+    const plan = JSON.parse(rawPlan);
+
+    const spec = plan.videoSpec || {};
+    const width = Number(spec.width) || 1080;
+    const height = Number(spec.height) || 1920;
+    const fps = Number(spec.fps) || 30;
+    const crf = Number(spec.crf) || 23;
+    const duration = Number(spec.targetDurationSec) || 60;
+    const format = spec.outputFormat || "mp4";
+    const outputFile = plan.media?.outputFile || `out/${safeSlug}.${format}`;
+    const bgMusic = plan.media?.bgMusic || null;
+
+    const cleanBgHex = String(bgColor || "0x0f0f12").replace(/^#/, "0x");
+    const scaleFilter = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:${cleanBgHex},fps=${fps},format=yuv420p`;
+
+    let cmdParts = [];
+    cmdParts.push("mkdir -p out");
+
+    if (backgroundInput) {
+      const safeBg = String(backgroundInput).replace(/^\/+/, "");
+      const ext = path.extname(safeBg).toLowerCase();
+      const isImage = [".png", ".jpg", ".jpeg", ".webp"].includes(ext);
+
+      if (isImage) {
+        cmdParts.push(
+          `ffmpeg -y -loop 1 -t ${duration} -i "${safeBg}"` +
+            (bgMusic ? ` -stream_loop -1 -i "${bgMusic}"` : "") +
+            ` -vf "${scaleFilter}"` +
+            (bgMusic ? ` -t ${duration} -c:v libx264 -crf ${crf} -preset veryfast -c:a aac -b:a 128k -shortest "${outputFile}"` : ` -t ${duration} -c:v libx264 -crf ${crf} -preset veryfast "${outputFile}"`)
+        );
+      } else {
+        cmdParts.push(
+          `ffmpeg -y -stream_loop -1 -i "${safeBg}"` +
+            (bgMusic ? ` -stream_loop -1 -i "${bgMusic}"` : "") +
+            ` -t ${duration} -vf "${scaleFilter}"` +
+            (bgMusic ? ` -c:v libx264 -crf ${crf} -preset veryfast -c:a aac -b:a 128k -shortest "${outputFile}"` : ` -c:v libx264 -crf ${crf} -preset veryfast "${outputFile}"`)
+        );
+      }
+    } else {
+      cmdParts.push(
+        `ffmpeg -y -f lavfi -i "color=c=${cleanBgHex}:s=${width}x${height}:r=${fps}:d=${duration}"` +
+          (bgMusic ? ` -stream_loop -1 -i "${bgMusic}"` : "") +
+          ` -vf "format=yuv420p"` +
+          (bgMusic ? ` -t ${duration} -c:v libx264 -crf ${crf} -preset veryfast -c:a aac -b:a 128k -shortest "${outputFile}"` : ` -t ${duration} -c:v libx264 -crf ${crf} -preset veryfast "${outputFile}"`)
+      );
+    }
+
+    const commandText = cmdParts.join(" && ");
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Perintah FFmpeg untuk "${safeSlug}" (${width}x${height} @ ${fps}fps, ${duration}s):\n\n${commandText}`,
         },
       ],
     };
