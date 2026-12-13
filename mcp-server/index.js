@@ -15,9 +15,27 @@ function resolveSafePath(relPath = ".") {
   return target;
 }
 
+function sanitizeSlug(rawSlug) {
+  const safeSlug = String(rawSlug || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (!safeSlug) {
+    throw new Error("Parameter slug tidak valid.");
+  }
+  return safeSlug;
+}
+
+const SceneSchema = z.object({
+  sceneNumber: z.number().int().positive(),
+  durationSec: z.number().positive(),
+  narration: z.string(),
+  visualNote: z.string().optional(),
+});
+
 const server = new McpServer({
   name: "free-video-maker-mcp",
-  version: "1.1.0",
+  version: "1.2.0",
 });
 
 server.tool(
@@ -121,26 +139,12 @@ server.tool(
     voice: z.string().optional().describe("Nama atau gaya suara narasi"),
     bgMusic: z.string().optional().describe("Nama file musik latar dari static/"),
     scenes: z
-      .array(
-        z.object({
-          sceneNumber: z.number().int().positive(),
-          durationSec: z.number().positive(),
-          narration: z.string(),
-          visualNote: z.string().optional(),
-        })
-      )
+      .array(SceneSchema)
       .min(1)
       .describe("Daftar adegan, durasi, narasi, dan catatan visual"),
   },
   async ({ slug, title, aspectRatio, durationSeconds, voice, bgMusic, scenes }) => {
-    const safeSlug = slug
-      .toLowerCase()
-      .replace(/[^a-z0-9-_]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-    if (!safeSlug) {
-      throw new Error("Parameter slug tidak valid.");
-    }
-
+    const safeSlug = sanitizeSlug(slug);
     const draftsDir = resolveSafePath("drafts");
     await fs.mkdir(draftsDir, { recursive: true });
 
@@ -152,6 +156,7 @@ server.tool(
       voice: voice || null,
       bgMusic: bgMusic || null,
       createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
       scenes,
     };
 
@@ -163,6 +168,162 @@ server.tool(
         {
           type: "text",
           text: `Draf video berhasil disimpan di drafts/${safeSlug}.json (${scenes.length} adegan, ${aspectRatio}, ${durationSeconds}s).`,
+        },
+      ],
+    };
+  }
+);
+
+server.tool(
+  "list_drafts",
+  "Menampilkan daftar draf video yang tersimpan di folder drafts/",
+  {},
+  async () => {
+    const draftsDir = resolveSafePath("drafts");
+    try {
+      await fs.access(draftsDir);
+    } catch {
+      return {
+        content: [{ type: "text", text: "Folder drafts/ belum ada atau masih kosong." }],
+      };
+    }
+
+    const entries = await fs.readdir(draftsDir, { withFileTypes: true });
+    const draftFiles = entries
+      .filter((e) => e.isFile() && e.name.endsWith(".json") && !e.name.endsWith(".render-plan.json"))
+      .map((e) => e.name);
+
+    if (!draftFiles.length) {
+      return { content: [{ type: "text", text: "Belum ada file draf di drafts/." }] };
+    }
+
+    const summary = [];
+    for (const file of draftFiles) {
+      try {
+        const raw = await fs.readFile(path.join(draftsDir, file), "utf8");
+        const parsed = JSON.parse(raw);
+        const sceneCount = Array.isArray(parsed.scenes) ? parsed.scenes.length : 0;
+        summary.push(
+          `- drafts/${file} | Judul: "${parsed.title || "-"}" | Rasio: ${parsed.aspectRatio || "-"} | Durasi: ${parsed.durationSeconds || "-"}s | Adegan: ${sceneCount}`
+        );
+      } catch {
+        summary.push(`- drafts/${file} (tidak dapat diparse)`);
+      }
+    }
+
+    return {
+      content: [{ type: "text", text: `Daftar draf:\n${summary.join("\n")}` }],
+    };
+  }
+);
+
+server.tool(
+  "read_and_update_draft",
+  "Membaca isi draf di drafts/<slug>.json dan/atau mengedit field/adegannya",
+  {
+    slug: z.string().describe("Nama slug draf tanpa ekstensi, misalnya video-ai-agent"),
+    updates: z
+      .object({
+        title: z.string().optional(),
+        aspectRatio: z.enum(["9:16", "16:9", "1:1"]).optional(),
+        durationSeconds: z.number().int().positive().max(600).optional(),
+        voice: z.string().nullable().optional(),
+        bgMusic: z.string().nullable().optional(),
+        scenes: z.array(SceneSchema).min(1).optional(),
+      })
+      .optional()
+      .describe("Jika diisi, perbarui bagian draf yang ditentukan lalu simpan"),
+  },
+  async ({ slug, updates }) => {
+    const safeSlug = sanitizeSlug(slug);
+    const draftPath = path.join(resolveSafePath("drafts"), `${safeSlug}.json`);
+    const raw = await fs.readFile(draftPath, "utf8");
+    const draft = JSON.parse(raw);
+
+    if (updates) {
+      if (typeof updates.title === "string") draft.title = updates.title;
+      if (updates.aspectRatio) draft.aspectRatio = updates.aspectRatio;
+      if (typeof updates.durationSeconds === "number") draft.durationSeconds = updates.durationSeconds;
+      if (updates.voice !== undefined) draft.voice = updates.voice;
+      if (updates.bgMusic !== undefined) draft.bgMusic = updates.bgMusic;
+      if (updates.scenes) draft.scenes = updates.scenes;
+      draft.updatedAt = new Date().toISOString();
+
+      await fs.writeFile(draftPath, JSON.stringify(draft, null, 2) + "\n", "utf8");
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: `${updates ? "Draf diperbarui" : "Isi draf"} (drafts/${safeSlug}.json):\n${JSON.stringify(draft, null, 2)}`,
+        },
+      ],
+    };
+  }
+);
+
+server.tool(
+  "build_render_plan",
+  "Menyusun parameter render (resolusi, FPS, durasi, aset) dari draf dan menyimpannya ke drafts/<slug>.render-plan.json",
+  {
+    slug: z.string().describe("Nama slug draf di folder drafts/"),
+    fps: z.number().int().min(15).max(60).default(30).describe("Frame per second, misalnya 30"),
+    outputFormat: z.enum(["mp4", "webm"]).default("mp4").describe("Format video keluaran"),
+    crf: z.number().int().min(14).max(35).default(23).describe("Kualitas kompresi CRF (semakin kecil semakin tajam)"),
+  },
+  async ({ slug, fps, outputFormat, crf }) => {
+    const safeSlug = sanitizeSlug(slug);
+    const draftsDir = resolveSafePath("drafts");
+    const draftPath = path.join(draftsDir, `${safeSlug}.json`);
+    const raw = await fs.readFile(draftPath, "utf8");
+    const draft = JSON.parse(raw);
+
+    const resolutionMap = {
+      "9:16": { width: 1080, height: 1920, label: "Vertical Short (9:16)" },
+      "16:9": { width: 1920, height: 1080, label: "Landscape (16:9)" },
+      "1:1": { width: 1080, height: 1080, label: "Square (1:1)" },
+    };
+    const res = resolutionMap[draft.aspectRatio] || resolutionMap["9:16"];
+
+    const scenes = Array.isArray(draft.scenes) ? draft.scenes : [];
+    const scenesDurationSec = scenes.reduce((acc, s) => acc + (Number(s.durationSec) || 0), 0);
+    const targetDurationSec = Number(draft.durationSeconds) || scenesDurationSec || 60;
+    const totalFrames = Math.round(targetDurationSec * fps);
+
+    const renderPlan = {
+      slug: safeSlug,
+      title: draft.title,
+      generatedAt: new Date().toISOString(),
+      videoSpec: {
+        aspectRatio: draft.aspectRatio || "9:16",
+        preset: res.label,
+        width: res.width,
+        height: res.height,
+        fps,
+        outputFormat,
+        crf,
+        targetDurationSec,
+        scenesDurationSec,
+        durationDiffSec: Number((scenesDurationSec - targetDurationSec).toFixed(2)),
+        totalFrames,
+      },
+      media: {
+        voice: draft.voice || null,
+        bgMusic: draft.bgMusic ? `static/${String(draft.bgMusic).replace(/^static\/+/, "")}` : null,
+        outputFile: `out/${safeSlug}.${outputFormat}`,
+      },
+      sceneCount: scenes.length,
+    };
+
+    const planPath = path.join(draftsDir, `${safeSlug}.render-plan.json`);
+    await fs.writeFile(planPath, JSON.stringify(renderPlan, null, 2) + "\n", "utf8");
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Render plan tersimpan di drafts/${safeSlug}.render-plan.json:\n${JSON.stringify(renderPlan, null, 2)}`,
         },
       ],
     };
