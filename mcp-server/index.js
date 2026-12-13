@@ -17,7 +17,7 @@ function resolveSafePath(relPath = ".") {
 
 const server = new McpServer({
   name: "free-video-maker-mcp",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 server.tool(
@@ -61,6 +61,110 @@ server.tool(
     const content = await fs.readFile(fullPath, "utf8");
     return {
       content: [{ type: "text", text: content }],
+    };
+  }
+);
+
+server.tool(
+  "list_static_assets",
+  "Membaca daftar aset di folder static/ beserta ukuran filenya",
+  {},
+  async () => {
+    const staticDir = resolveSafePath("static");
+    try {
+      await fs.access(staticDir);
+    } catch {
+      return {
+        content: [{ type: "text", text: "Folder static/ tidak ditemukan." }],
+      };
+    }
+
+    async function scanDir(currentDir, prefix = "") {
+      const entries = await fs.readdir(currentDir, { withFileTypes: true });
+      let results = [];
+      for (const entry of entries) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const full = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          results = results.concat(await scanDir(full, rel));
+        } else if (entry.isFile()) {
+          const stat = await fs.stat(full);
+          const kb = (stat.size / 1024).toFixed(1);
+          results.push(`- ${rel} (${kb} KB)`);
+        }
+      }
+      return results;
+    }
+
+    const assets = await scanDir(staticDir);
+    return {
+      content: [
+        {
+          type: "text",
+          text: assets.length
+            ? `Daftar aset di static/:\n${assets.join("\n")}`
+            : "Folder static/ kosong.",
+        },
+      ],
+    };
+  }
+);
+
+server.tool(
+  "create_video_draft",
+  "Menyiapkan dan menyimpan draf skrip serta parameter video ke folder drafts/",
+  {
+    slug: z.string().describe("Nama file draf tanpa ekstensi, misalnya video-ai-agent"),
+    title: z.string().describe("Judul utama video"),
+    aspectRatio: z.enum(["9:16", "16:9", "1:1"]).default("9:16").describe("Rasio aspek video"),
+    durationSeconds: z.number().int().positive().max(600).default(60).describe("Target durasi dalam detik"),
+    voice: z.string().optional().describe("Nama atau gaya suara narasi"),
+    bgMusic: z.string().optional().describe("Nama file musik latar dari static/"),
+    scenes: z
+      .array(
+        z.object({
+          sceneNumber: z.number().int().positive(),
+          durationSec: z.number().positive(),
+          narration: z.string(),
+          visualNote: z.string().optional(),
+        })
+      )
+      .min(1)
+      .describe("Daftar adegan, durasi, narasi, dan catatan visual"),
+  },
+  async ({ slug, title, aspectRatio, durationSeconds, voice, bgMusic, scenes }) => {
+    const safeSlug = slug
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!safeSlug) {
+      throw new Error("Parameter slug tidak valid.");
+    }
+
+    const draftsDir = resolveSafePath("drafts");
+    await fs.mkdir(draftsDir, { recursive: true });
+
+    const draftData = {
+      slug: safeSlug,
+      title,
+      aspectRatio,
+      durationSeconds,
+      voice: voice || null,
+      bgMusic: bgMusic || null,
+      createdAt: new Date().toISOString(),
+      scenes,
+    };
+
+    const outPath = path.join(draftsDir, `${safeSlug}.json`);
+    await fs.writeFile(outPath, JSON.stringify(draftData, null, 2) + "\n", "utf8");
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Draf video berhasil disimpan di drafts/${safeSlug}.json (${scenes.length} adegan, ${aspectRatio}, ${durationSeconds}s).`,
+        },
+      ],
     };
   }
 );
